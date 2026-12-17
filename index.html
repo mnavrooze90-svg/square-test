@@ -6,23 +6,29 @@
 <title>Two squares: connection test</title>
 <!--
   =====================================================================
-  TURN RELAY SERVERS GO HERE  (leave the list empty for now)
+  YOUR TURN RELAY SETTINGS: PASTE THEM HERE
   =====================================================================
-  Two players can usually connect directly. Some networks (many mobile,
-  office and school networks) block that, and then you need a TURN relay.
-  Add yours between the square brackets, in this shape:
+  Your TURN provider gives you one or more server addresses, a username
+  and a credential (password). Paste them between the quote marks.
+  Addresses look like  turn:something.example.com:3478
+  or                   turns:something.example.com:443?transport=tcp
+  Put each address in its own quotes, with a comma after it.
 
-    { urls: 'turn:your-turn-server.example:3478', username: 'name', credential: 'password' },
-    { urls: 'turns:your-turn-server.example:443?transport=tcp', username: 'name', credential: 'password' },
-
-  Note: anyone who can open your page can read what you put here.
+  Anyone who opens your page can read these. Use a free plan only, and be
+  ready to delete them at your provider and paste in new ones.
 -->
 <script>
-const TURN_SERVERS = [
-  // add TURN servers here
+const TURN_URLS = [
+  'turn:global.relay.metered.ca:80',
+  'turn:global.relay.metered.ca:80?transport=tcp',
+  'turn:global.relay.metered.ca:443',
+  'turns:global.relay.metered.ca:443?transport=tcp',
 ];
-/* true = only connect through a relay. Useful for checking that your TURN server works. */
-const FORCE_RELAY = false;
+const TURN_USERNAME   = 'e3aec54e734aa3089a9ba686';
+const TURN_CREDENTIAL = 'zgPzu3Ihv0fePE1o';
+
+/* STUN servers help two players find a direct route. These public ones need no account. */
+const STUN_URLS = ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478', 'stun:stun.relay.metered.ca:80'];
 </script>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js"></script>
 <style>
@@ -42,6 +48,10 @@ const FORCE_RELAY = false;
             display: flex; flex-wrap: wrap; gap: 6px 26px; justify-content: center; }
   #alert { max-width: 800px; margin: 10px auto; padding: 10px 14px; background: #f6d2b8; border: 3px solid #a32015; border-radius: 8px; color: #7d150c; font-weight: bold; }
   .dot { display: inline-block; width: 11px; height: 11px; border-radius: 50%; margin-right: 6px; }
+  .opt { display: block; margin: 16px 0 4px; font-size: 17px; cursor: pointer; }
+  .opt input { width: auto; margin: 0 6px 0 0; }
+  .note { font-size: 13px; line-height: 1.45; margin: 4px 0; }
+  #relayMsg { font-size: 14px; font-weight: bold; margin: 8px 0 0; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -58,6 +68,10 @@ const FORCE_RELAY = false;
     <input id="codeInput" maxlength="5" autocomplete="off" spellcheck="false" aria-label="Room code">
     <button id="connectBtn">Connect</button>
   </div>
+  <label class="opt"><input type="checkbox" id="forceRelay">Force relay (for testing)</label>
+  <p class="note">The relay username and credential are inside this page, so anyone who opens it can read them.
+     Use only a free plan, and be ready to replace them.</p>
+  <p id="relayMsg"></p>
   <p id="startMsg"></p>
 </div>
 
@@ -94,7 +108,8 @@ const ctx = $('field').getContext('2d');
 
 let role = null;          // 'host' or 'join'
 let peer = null, conn = null, connected = false, connecting = false;
-let code = '', lastHeard = 0, rtt = null, route = 'checking…', openTimer = 0, signalTimer = 0;
+let code = '', lastHeard = 0, rtt = null, openTimer = 0, signalTimer = 0;
+let myRoute = null, theirRoute = null;          // { relay, over } for each end of the connection
 let squares, seq = 0, lastSeq = 0, snaps = [], offset = null;
 
 /* my random id, so the host recognises me when I reconnect */
@@ -116,12 +131,48 @@ function ready() {
   return true;
 }
 
-function peerOptions() {
-  // PeerJS's own STUN/TURN defaults, plus yours
-  const base = (window.peerjs && peerjs.util && peerjs.util.defaultConfig) || { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
-  const config = Object.assign({}, base, { iceServers: base.iceServers.concat(TURN_SERVERS) });
-  if (FORCE_RELAY) config.iceTransportPolicy = 'relay';
-  return { config };
+const hasTurn = () => TURN_URLS.length > 0;
+const forced = () => $('forceRelay').checked;
+
+/* the ICE settings: the normal STUN servers plus your TURN relay. A direct route is preferred;
+   the relay is used when no direct route works, or always when "Force relay" is ticked. */
+function iceConfig(relayOnly) {
+  const iceServers = [{ urls: STUN_URLS }];
+  if (hasTurn()) iceServers.push({ urls: TURN_URLS, username: TURN_USERNAME, credential: TURN_CREDENTIAL });
+  return { iceServers, iceTransportPolicy: relayOnly ? 'relay' : 'all', sdpSemantics: 'unified-plan' };
+}
+function peerOptions() { return { config: iceConfig(forced()) }; }
+
+/* asks the relay for an address, to find out early whether your settings work */
+let relayCheck = null;
+function checkRelay() {
+  if (relayCheck) return relayCheck;
+  const say = (text, good) => { $('relayMsg').textContent = text; $('relayMsg').style.color = good ? '#2f6320' : '#8a170c'; };
+  if (!hasTurn()) { say('No relay is set up yet, so only direct connections can work.', false); return relayCheck = Promise.resolve(false); }
+  say('Checking your relay server…', true);
+  return relayCheck = new Promise(done => {
+    let pc, timer;
+    const finish = ok => {
+      clearTimeout(timer); if (pc) pc.close(); pc = null;
+      say(ok ? 'Your relay server answered.' : 'Your relay server did not answer. Check the addresses, username and credential at the top of the file.', ok);
+      done(ok);
+    };
+    try {
+      pc = new RTCPeerConnection(iceConfig(true));
+      pc.onicecandidate = e => { if (pc && e.candidate && / typ relay /.test(e.candidate.candidate)) finish(true); };
+      pc.createDataChannel('check');
+      pc.createOffer().then(o => pc && pc.setLocalDescription(o)).catch(() => finish(false));
+      timer = setTimeout(() => finish(false), 10000);
+    } catch (e) { finish(false); }
+  });
+}
+
+/* catches typing mistakes in the settings, and "Force relay" with nothing to force */
+function settingsOk() {
+  if (forced() && !hasTurn()) { alertBox('"Force relay" is ticked but no TURN server is set up. Paste yours at the top of the file, or untick the box.'); return false; }
+  try { new RTCPeerConnection(iceConfig(false)).close(); }
+  catch (e) { alertBox('There is a mistake in the TURN settings at the top of the file: ' + e.message); return false; }
+  return true;
 }
 
 /* creates the PeerJS object and watches the signalling ("matchmaking") server */
@@ -219,7 +270,8 @@ function connectToHost() {
   });
   clearTimeout(openTimer);
   openTimer = setTimeout(() => {
-    if (!connected) joinFailed('Could not connect to the host. One of your networks may be blocking direct connections; a TURN relay fixes that.');
+    if (!connected) joinFailed(hasTurn() ? 'Could not connect to the host, directly or through the relay. Check the TURN settings (and that the host has the same version of the page).'
+                                       : 'Could not connect to the host. One of your networks may be blocking direct connections; a TURN relay fixes that.');
   }, 20000);
 }
 
@@ -235,7 +287,7 @@ function joinFailed(text) {
 /* ---------------- once connected ---------------- */
 function goOnline() {
   connected = true; connecting = false; lastHeard = performance.now();
-  rtt = null; route = 'checking…';
+  rtt = null; myRoute = theirRoute = null;
   clearTimeout(openTimer);
   show('start', false); show('waiting', false); show('game', true); show('reconnectBtn', false);
   $('startMsg').textContent = ''; alertBox('');
@@ -258,6 +310,7 @@ function receive(m) {
   if (!m || typeof m !== 'object') return;
   lastHeard = performance.now();
   if (m.type === 'ping') send({ type: 'pong', t: m.t });
+  else if (m.type === 'route') { theirRoute = { relay: !!m.relay }; drawStatus(); }
   else if (m.type === 'pong') { rtt = Math.round(performance.now() - m.t); drawStatus(); }
   else if (m.type === 'click' && role === 'host') setTarget(1, m.x, m.y);
   else if (m.type === 'state' && role === 'join') {
@@ -282,8 +335,12 @@ async function findRoute() {
     stats.forEach(s => { if (s.type === 'transport' && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId); });
     if (!pair) stats.forEach(s => { if (s.type === 'candidate-pair' && s.state === 'succeeded' && (s.nominated || s.selected)) pair = s; });
     const a = pair && stats.get(pair.localCandidateId), b = pair && stats.get(pair.remoteCandidateId);
-    route = !a || !b ? 'unknown' : a.candidateType === 'relay' || b.candidateType === 'relay' ? 'via relay' : 'direct';
-  } catch (e) { route = 'unknown'; }
+    if (c !== conn) return;
+    if (a && b) {
+      myRoute = { relay: a.candidateType === 'relay', over: a.relayProtocol || '', sawRelay: b.candidateType === 'relay' };
+      send({ type: 'route', relay: myRoute.relay });
+    }
+  } catch (e) { /* this browser will not say */ }
   if (c === conn) drawStatus();
 }
 
@@ -342,12 +399,19 @@ function draw() {
   ctx.globalAlpha = 1;
 }
 
+function routeText() {
+  if (!myRoute) return 'checking…';
+  const mine = myRoute.relay, theirs = myRoute.sawRelay || !!(theirRoute && theirRoute.relay);
+  if (mine) return 'THROUGH THE RELAY' + (myRoute.over ? ' (you reach it by ' + myRoute.over.toUpperCase() + ')' : '');
+  if (theirs) return 'THROUGH THE RELAY (on the other player\u2019s side)';
+  return theirRoute ? 'DIRECT' : 'checking…';
+}
 function drawStatus() {
   $('dot').style.background = connected ? '#3d7a2a' : '#a32015';
   $('sConn').textContent = connected ? 'Connected' : connecting ? 'Connecting…' : 'Not connected';
   $('sRoom').textContent = 'Room ' + code + (role === 'host' ? ' (you are blue)' : ' (you are orange)');
   $('sRtt').textContent = 'Round trip: ' + (connected && rtt !== null ? rtt + ' ms' : '–');
-  $('sType').textContent = 'Connection: ' + (connected ? route : '–');
+  $('sType').textContent = 'Connection: ' + (connected ? routeText() : '–');
 }
 
 /* ---------------- input ---------------- */
@@ -364,10 +428,10 @@ function leave() {
   show('start', true); show('waiting', false); show('game', false); show('joinForm', false);
   $('startMsg').textContent = ''; alertBox('');
 }
-$('hostBtn').onclick = () => { if (ready()) { alertBox(''); startHost(); } };
+$('hostBtn').onclick = () => { if (ready() && settingsOk()) { alertBox(''); startHost(); } };
 $('joinBtn').onclick = () => { if (ready()) { show('joinForm', true); $('codeInput').focus(); } };
-$('connectBtn').onclick = () => { if (ready()) startJoin(); };
-$('codeInput').onkeydown = e => { if (e.key === 'Enter' && ready()) startJoin(); };
+$('connectBtn').onclick = () => { if (ready() && settingsOk()) startJoin(); };
+$('codeInput').onkeydown = e => { if (e.key === 'Enter' && ready() && settingsOk()) startJoin(); };
 $('reconnectBtn').onclick = connectToHost;
 $('leaveBtn').onclick = leave;
 window.addEventListener('pagehide', () => { if (peer) peer.destroy(); });
@@ -390,7 +454,7 @@ try {
 } catch (e) { setInterval(tick, 16); }
 
 resetSquares();
-ready();
+if (ready() && settingsOk()) checkRelay();
 requestAnimationFrame(draw);
 </script>
 </body>
